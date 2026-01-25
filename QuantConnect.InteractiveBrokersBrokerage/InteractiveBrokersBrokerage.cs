@@ -103,6 +103,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         /// </summary>
         public static string DefaultVersion { get; } = "1034";
 
+        private readonly bool _ibAutomaterEnabled = Config.GetBool("ib-automater-enabled", true);
         private IBAutomater.IBAutomater _ibAutomater;
 
         // Existing orders created in TWS can *only* be cancelled/modified when connected with ClientId = 0
@@ -740,7 +741,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         {
             if (!IsConnected)
             {
-                if (_ibAutomater.IsWithinScheduledServerResetTimes())
+                if (_ibAutomaterEnabled && _ibAutomater.IsWithinScheduledServerResetTimes())
                 {
                     // Occasionally the disconnection due to the IB reset period might last
                     // much longer than expected during weekends (even up to the cash sync time).
@@ -837,18 +838,25 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
 
             Log.Trace("InteractiveBrokersBrokerage.Connect(): not connected, start connecting now...");
 
-            var lastAutomaterStartResult = _ibAutomater.GetLastStartResult();
-            if (lastAutomaterStartResult.HasError)
+            if (_ibAutomaterEnabled)
             {
-                lastAutomaterStartResult = _ibAutomater.Start(false);
-                CheckIbAutomaterError(lastAutomaterStartResult);
-                // There was an error but we did not throw, must be another 2FA timeout, we can't continue
+                var lastAutomaterStartResult = _ibAutomater.GetLastStartResult();
                 if (lastAutomaterStartResult.HasError)
                 {
-                    // we couldn't start IBAutomater, so we cannot connect
-                    OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Warning, "IBAutomaterWarning", $"Unable to restart IBAutomater: {lastAutomaterStartResult.ErrorMessage}"));
-                    return;
+                    lastAutomaterStartResult = _ibAutomater.Start(false);
+                    CheckIbAutomaterError(lastAutomaterStartResult);
+                    // There was an error but we did not throw, must be another 2FA timeout, we can't continue
+                    if (lastAutomaterStartResult.HasError)
+                    {
+                        // we couldn't start IBAutomater, so we cannot connect
+                        OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Warning, "IBAutomaterWarning", $"Unable to restart IBAutomater: {lastAutomaterStartResult.ErrorMessage}"));
+                        return;
+                    }
                 }
+            }
+            else
+            {
+                Log.Trace("InteractiveBrokersBrokerage.Connect(): IBAutomater disabled, skipping gateway management");
             }
 
             _stateManager.IsConnecting = true;
@@ -1045,7 +1053,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
             }
 
             if (!_isDisposeCalled &&
-                !_ibAutomater.IsWithinScheduledServerResetTimes() &&
+                (!_ibAutomaterEnabled || !_ibAutomater.IsWithinScheduledServerResetTimes()) &&
                 IsConnected &&
                 // do not run heart beat if we are close to daily restarts
                 DateTime.Now.TimeOfDay < _heartBeatTimeLimit &&
@@ -1372,7 +1380,14 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                 return;
             }
 
-            ValidateSubscription();
+            if (Config.GetBool("ib-validate-subscription", true))
+            {
+                ValidateSubscription();
+            }
+            else
+            {
+                Log.Trace("InteractiveBrokersBrokerage.Initialize(): subscription validation disabled by config");
+            }
 
             _isInitialized = true;
             _loadExistingHoldings = loadExistingHoldings;
@@ -1418,25 +1433,32 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
             _subscriptionManager.SubscribeImpl += (s, t) => Subscribe(s);
             _subscriptionManager.UnsubscribeImpl += (s, t) => Unsubscribe(s);
 
-            Log.Trace("InteractiveBrokersBrokerage.InteractiveBrokersBrokerage(): Starting IB Automater...");
-
-            // start IB Gateway
-            var exportIbGatewayLogs = true; // Config.GetBool("ib-export-ibgateway-logs");
-            _ibAutomater = new IBAutomater.IBAutomater(ibDirectory, ibVersion, userName, password, tradingMode, port, exportIbGatewayLogs);
-            _ibAutomater.OutputDataReceived += OnIbAutomaterOutputDataReceived;
-            _ibAutomater.ErrorDataReceived += OnIbAutomaterErrorDataReceived;
-            _ibAutomater.Exited += OnIbAutomaterExited;
-            _ibAutomater.Restarted += OnIbAutomaterRestarted;
-
-            try
+            if (_ibAutomaterEnabled)
             {
-                CheckIbAutomaterError(_ibAutomater.Start(false));
+                Log.Trace("InteractiveBrokersBrokerage.InteractiveBrokersBrokerage(): Starting IB Automater...");
+
+                // start IB Gateway
+                var exportIbGatewayLogs = true; // Config.GetBool("ib-export-ibgateway-logs");
+                _ibAutomater = new IBAutomater.IBAutomater(ibDirectory, ibVersion, userName, password, tradingMode, port, exportIbGatewayLogs);
+                _ibAutomater.OutputDataReceived += OnIbAutomaterOutputDataReceived;
+                _ibAutomater.ErrorDataReceived += OnIbAutomaterErrorDataReceived;
+                _ibAutomater.Exited += OnIbAutomaterExited;
+                _ibAutomater.Restarted += OnIbAutomaterRestarted;
+
+                try
+                {
+                    CheckIbAutomaterError(_ibAutomater.Start(false));
+                }
+                catch
+                {
+                    // we are going the kill the deployment, let's clean up the automater
+                    _ibAutomater.DisposeSafely();
+                    throw;
+                }
             }
-            catch
+            else
             {
-                // we are going the kill the deployment, let's clean up the automater
-                _ibAutomater.DisposeSafely();
-                throw;
+                Log.Trace("InteractiveBrokersBrokerage.InteractiveBrokersBrokerage(): IB Automater disabled by config");
             }
 
             // default the weekly restart to one hour before FX market open (GetNextWeekendReconnectionTimeUtc)
@@ -2181,7 +2203,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                 return;
             }
 
-            var isResetTime = _ibAutomater.IsWithinScheduledServerResetTimes();
+            var isResetTime = _ibAutomaterEnabled && _ibAutomater.IsWithinScheduledServerResetTimes();
 
             if (!isResetTime)
             {
@@ -4632,7 +4654,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         /// <returns>True if selection can take place</returns>
         public bool CanPerformSelection()
         {
-            return !_ibAutomater.IsWithinScheduledServerResetTimes() && IsConnected;
+            return (!_ibAutomaterEnabled || !_ibAutomater.IsWithinScheduledServerResetTimes()) && IsConnected;
         }
 
         /// <summary>
@@ -5073,7 +5095,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         public override bool ShouldPerformCashSync(DateTime currentTimeUtc)
         {
             return base.ShouldPerformCashSync(currentTimeUtc)
-                && !_ibAutomater.IsWithinScheduledServerResetTimes()
+                && (!_ibAutomaterEnabled || !_ibAutomater.IsWithinScheduledServerResetTimes())
                 && IsConnected;
         }
 
@@ -5126,7 +5148,10 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
             {
                 Task.Factory.StartNew(() =>
                 {
-                    _ibAutomater.Stop();
+                    if (_ibAutomaterEnabled)
+                    {
+                        _ibAutomater?.Stop();
+                    }
                     var message = "2FA authentication confirmation required to reconnect.";
                     OnMessage(BrokerageMessageEvent.Disconnected(message));
                     OnMessage(new BrokerageMessageEvent(BrokerageMessageType.ActionRequired, "2FAAuthRequired", message));
@@ -5162,6 +5187,11 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         {
             try
             {
+                if (!_ibAutomaterEnabled)
+                {
+                    Log.Trace("InteractiveBrokersBrokerage.StartGatewayRestartTask(): IB Automater disabled, skipping restart scheduling");
+                    return;
+                }
                 if (_isDisposeCalled || IsRestartInProgress())
                 {
                     // if we are disposed or we already triggered the restart skip a new call
@@ -5221,6 +5251,11 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         /// </summary>
         private void StartGatewayWeeklyRestartTask()
         {
+            if (!_ibAutomaterEnabled)
+            {
+                Log.Trace("InteractiveBrokersBrokerage.StartGatewayWeeklyRestartTask(): IB Automater disabled, skipping weekly restart scheduling");
+                return;
+            }
             if (_isDisposeCalled)
             {
                 Log.Trace("InteractiveBrokersBrokerage.StartGatewayWeeklyRestartTask(): skipped request: we are disposed");
@@ -5297,6 +5332,10 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
 
         private void OnIbAutomaterExited(object sender, ExitedEventArgs e)
         {
+            if (!_ibAutomaterEnabled)
+            {
+                return;
+            }
             lock (_lastIBAutomaterExitTimeLock)
             {
                 _lastIBAutomaterExitTime = DateTime.UtcNow;
@@ -5385,7 +5424,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         private TimeSpan GetRestartDelay()
         {
             // during weekends wait until one hour before FX market open before restarting IBAutomater
-            return _ibAutomater.IsWithinWeekendServerResetTimes()
+            return _ibAutomaterEnabled && _ibAutomater.IsWithinWeekendServerResetTimes()
                ? GetNextWeekendReconnectionTimeUtc() - DateTime.UtcNow
                : _defaultRestartDelay;
         }
@@ -5394,7 +5433,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         {
             var utcNow = DateTime.UtcNow;
             // during weekends (including the whole Sunday) we wait until the time configured by the user
-            if (_ibAutomater.IsWithinWeekendServerResetTimes() || utcNow.DayOfWeek == DayOfWeek.Sunday)
+            if ((_ibAutomaterEnabled && _ibAutomater.IsWithinWeekendServerResetTimes()) || utcNow.DayOfWeek == DayOfWeek.Sunday)
             {
                 var delay = GetNextWeeklyRestartTimeUtc(utcNow) - utcNow;
 
@@ -5410,6 +5449,10 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
 
         private void OnIbAutomaterRestarted(object sender, EventArgs e)
         {
+            if (!_ibAutomaterEnabled)
+            {
+                return;
+            }
             Log.Trace("InteractiveBrokersBrokerage.OnIbAutomaterRestarted()");
 
             _stateManager.Reset();
