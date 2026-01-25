@@ -58,6 +58,7 @@ using System.Runtime.CompilerServices;
 using System.Net.Http;
 
 [assembly: InternalsVisibleTo("QuantConnect.Tests.Brokerages.InteractiveBrokers")]
+[assembly: InternalsVisibleTo("QuantConnect.Tests")]
 
 namespace QuantConnect.Brokerages.InteractiveBrokers
 {
@@ -106,8 +107,13 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         private readonly bool _ibAutomaterEnabled = Config.GetBool("ib-automater-enabled", true);
         private IBAutomater.IBAutomater _ibAutomater;
 
-        // Existing orders created in TWS can *only* be cancelled/modified when connected with ClientId = 0
-        private const int ClientId = 0;
+        private int _clientId;
+
+        internal static int ResolveClientId()
+        {
+            // Existing orders created in TWS can *only* be cancelled/modified when connected with ClientId = 0
+            return Config.GetInt("ib-client-id", 0);
+        }
 
         // daily restart is at 23:45 local host time
         private static TimeSpan _heartBeatTimeLimit = new(23, 0, 0);
@@ -775,7 +781,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
             var filter = new ExecutionFilter
             {
                 AcctCode = _account,
-                ClientId = ClientId,
+                ClientId = _clientId,
                 Exchange = exchange,
                 SecType = type ?? IB.SecurityType.Undefined,
                 Symbol = symbol,
@@ -895,7 +901,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
 
                     // we're going to try and connect several times, if successful break
                     Log.Trace("InteractiveBrokersBrokerage.Connect(): calling _client.ClientSocket.eConnect()");
-                    _client.ClientSocket.eConnect(_host, _port, ClientId);
+                    _client.ClientSocket.eConnect(_host, _port, _clientId);
 
                     if (!_connectEvent.WaitOne(TimeSpan.FromSeconds(15)))
                     {
@@ -1421,6 +1427,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
             _account = account;
             _host = host;
             _port = port;
+            _clientId = ResolveClientId();
 
             _agentDescription = agentDescription;
 
@@ -2901,7 +2908,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
 
             var ibOrder = new IBApi.Order
             {
-                ClientId = ClientId,
+                ClientId = _clientId,
                 OrderId = ibOrderId,
                 Account = _account,
                 Action = ConvertOrderDirection(direction),
