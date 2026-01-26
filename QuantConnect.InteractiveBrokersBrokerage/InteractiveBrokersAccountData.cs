@@ -29,6 +29,11 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         public ConcurrentDictionary<string, string> AccountProperties { get; } = new ConcurrentDictionary<string, string>();
 
         /// <summary>
+        /// The raw IB account summary properties
+        /// </summary>
+        public ConcurrentDictionary<string, string> AccountSummaryProperties { get; } = new ConcurrentDictionary<string, string>();
+
+        /// <summary>
         /// The account cash balances indexed by currency
         /// </summary>
         public ConcurrentDictionary<string, decimal> CashBalances { get; } = new ConcurrentDictionary<string, decimal>();
@@ -44,8 +49,22 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         public void Clear()
         {
             AccountProperties.Clear();
+            AccountSummaryProperties.Clear();
             CashBalances.Clear();
             AccountHoldings.Clear();
+        }
+
+        /// <summary>
+        /// Returns a snapshot copy of the account properties.
+        /// </summary>
+        public Dictionary<string, string> GetAccountSummarySnapshot()
+        {
+            var snapshot = new Dictionary<string, string>(AccountSummaryProperties);
+            foreach (var entry in AccountProperties)
+            {
+                snapshot[entry.Key] = entry.Value;
+            }
+            return snapshot;
         }
 
         public class MergedHoldings
