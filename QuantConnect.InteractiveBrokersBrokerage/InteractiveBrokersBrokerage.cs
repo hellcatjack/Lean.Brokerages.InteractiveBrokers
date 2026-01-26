@@ -16,6 +16,7 @@
 using IBApi;
 using NodaTime;
 using QuantConnect.Configuration;
+using QuantConnect.Brokerages;
 using QuantConnect.Data;
 using QuantConnect.Data.Market;
 using QuantConnect.IBAutomater;
@@ -66,7 +67,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
     /// The Interactive Brokers brokerage
     /// </summary>
     [BrokerageFactory(typeof(InteractiveBrokersBrokerageFactory))]
-    public sealed class InteractiveBrokersBrokerage : Brokerage, IDataQueueHandler, IDataQueueUniverseProvider
+    public sealed class InteractiveBrokersBrokerage : Brokerage, IDataQueueHandler, IDataQueueUniverseProvider, IAccountSummaryProvider
     {
         /// <summary>
         /// The name of the brokerage.
@@ -324,6 +325,32 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         /// </summary>
         public InteractiveBrokersBrokerage() : base(BrokerageName)
         {
+        }
+
+        /// <summary>
+        /// Returns a snapshot copy of the current IB account summary values.
+        /// </summary>
+        public Dictionary<string, string> GetAccountSummarySnapshot()
+        {
+            return _accountData.GetAccountSummarySnapshot();
+        }
+
+        internal void SetAccountSummaryValueForTesting(string currency, string tag, string value)
+        {
+            if (string.IsNullOrEmpty(currency) || string.IsNullOrEmpty(tag))
+            {
+                return;
+            }
+            _accountData.AccountSummaryProperties[$"{currency}:{tag}"] = value;
+        }
+
+        internal void SetAccountValueForTesting(string currency, string tag, string value)
+        {
+            if (string.IsNullOrEmpty(currency) || string.IsNullOrEmpty(tag))
+            {
+                return;
+            }
+            _accountData.AccountProperties[$"{currency}:{tag}"] = value;
         }
 
         /// <summary>
@@ -5556,6 +5583,17 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         private void HandleAccountSummary(object sender, IB.AccountSummaryEventArgs e)
         {
             Log.Trace($"InteractiveBrokersBrokerage.HandleAccountSummary(): Request id: {e.RequestId}, Account: {e.Account}, Tag: {e.Tag}, Value: {e.Value}, Currency: {e.Currency}");
+            try
+            {
+                if (!string.IsNullOrEmpty(e.Currency) && !string.IsNullOrEmpty(e.Tag))
+                {
+                    _accountData.AccountSummaryProperties[$"{e.Currency}:{e.Tag}"] = e.Value;
+                }
+            }
+            catch (Exception err)
+            {
+                Log.Error("InteractiveBrokersBrokerage.HandleAccountSummary(): " + err);
+            }
         }
 
         private void HandleFamilyCodes(object sender, IB.FamilyCodesEventArgs e)
