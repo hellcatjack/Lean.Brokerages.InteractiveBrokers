@@ -2900,6 +2900,44 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         }
 
         /// <summary>
+        /// Applies IB algo fields (<c>AlgoStrategy</c>/<c>AlgoParams</c>) from LEAN order properties.
+        /// </summary>
+        internal static void ApplyAlgoOrderProperties(Order order, IBApi.Order ibOrder)
+        {
+            if (order == null || ibOrder == null)
+            {
+                return;
+            }
+
+            if (order.Properties is not InteractiveBrokersOrderProperties properties)
+            {
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(properties.AlgoStrategy))
+            {
+                return;
+            }
+
+            ibOrder.AlgoStrategy = properties.AlgoStrategy.Trim();
+
+            if (properties.AlgoParams == null || properties.AlgoParams.Count == 0)
+            {
+                return;
+            }
+
+            ibOrder.AlgoParams = new List<TagValue>();
+            foreach (var kvp in properties.AlgoParams)
+            {
+                if (string.IsNullOrWhiteSpace(kvp.Key) || kvp.Value == null)
+                {
+                    continue;
+                }
+                ibOrder.AlgoParams.Add(new TagValue(kvp.Key.Trim(), kvp.Value.Trim()));
+            }
+        }
+
+        /// <summary>
         /// Converts a QC order to an IB order
         /// </summary>
         private IBApi.Order ConvertOrder(List<Order> orders, Contract contract, int ibOrderId)
@@ -2947,6 +2985,15 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                 Rule80A = _agentDescription,
                 OutsideRth = outsideRth
             };
+
+            // Preserve QC order tag for later reconciliation from IB open orders. This is especially
+            // important for the StockLean Lean bridge because the backend matches orders by tag.
+            //
+            // IB docs say "Use an empty string if not applicable."  https://www.interactivebrokers.com/campus/ibkr-api-page/twsapi-ref/#order-ref
+            var tag = order.Tag;
+            ibOrder.OrderRef = string.IsNullOrWhiteSpace(tag) ? string.Empty : tag.Trim();
+
+            ApplyAlgoOrderProperties(order, ibOrder);
 
             var gtdTimeInForce = order.TimeInForce as GoodTilDateTimeInForce;
             if (gtdTimeInForce != null)
@@ -3102,6 +3149,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
             var result = new List<Order>();
             var quantitySign = ConvertOrderDirection(ibOrder.Action) == OrderDirection.Sell ? -1 : 1;
             var quantity = Convert.ToInt32(ibOrder.TotalQuantity) * quantitySign;
+            var orderRef = ibOrder.OrderRef;
 
             if (contract.SecType == IB.SecurityType.Bag)
             {
@@ -3133,7 +3181,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
 
                     if (!TryConvertOrder(ibOrder.Tif, ibOrder.GoodTillDate, ibOrder.OrderId, ibOrder.AuxPrice, orderType,
                             comboLeg.Ratio * quantitySignLeg * quantity, legLimitPrice, 0, 0, contractDetails.Contract, group, orderState,
-                            out var leanOrder))
+                            out var leanOrder, orderRef))
                     {
                         // if we fail to convert one leg, we fail the whole order
                         return new List<Order>();
@@ -3143,7 +3191,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                 }
             }
             else if (TryConvertOrder(ibOrder.Tif, ibOrder.GoodTillDate, ibOrder.OrderId, ibOrder.AuxPrice, ConvertOrderType(ibOrder), quantity,
-                ibOrder.LmtPrice, ibOrder.TrailStopPrice, ibOrder.TrailingPercent, contract, null, orderState, out var leanOrder))
+                ibOrder.LmtPrice, ibOrder.TrailStopPrice, ibOrder.TrailingPercent, contract, null, orderState, out var leanOrder, orderRef))
             {
                 result.Add(leanOrder);
             }
@@ -3173,12 +3221,12 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
 
         private bool TryConvertOrder(string timeInForce, string goodTillDate, int ibOrderId, double auxPrice, OrderType orderType, decimal quantity,
             double limitPrice, double trailingStopPrice, double trailingPercentage, Contract contract, GroupOrderManager groupOrderManager, OrderState orderState,
-            out Order leanOrder)
+            out Order leanOrder, string tag = null)
         {
             try
             {
                 leanOrder = ConvertOrder(timeInForce, goodTillDate, ibOrderId, auxPrice, orderType, quantity,
-                    limitPrice, trailingStopPrice, trailingPercentage, contract, groupOrderManager, orderState);
+                    limitPrice, trailingStopPrice, trailingPercentage, contract, groupOrderManager, orderState, tag);
                 return true;
             }
             catch (Exception ex)
@@ -3190,7 +3238,8 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         }
 
         private Order ConvertOrder(string timeInForce, string goodTillDate, int ibOrderId, double auxPrice, OrderType orderType, decimal quantity,
-            double limitPrice, double trailingStopPrice, double trailingPercentage, Contract contract, GroupOrderManager groupOrderManager, OrderState orderState)
+            double limitPrice, double trailingStopPrice, double trailingPercentage, Contract contract, GroupOrderManager groupOrderManager, OrderState orderState,
+            string tag)
         {
             // this function is called by GetOpenOrders which is mainly used by the setup handler to
             // initialize algorithm state.  So the only time we'll be executing this code is when the account
@@ -3198,26 +3247,30 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
             // because of this we can't get the time accurately
 
             Order order;
+            var orderTag = string.IsNullOrWhiteSpace(tag) ? string.Empty : tag.Trim();
             var mappedSymbol = MapSymbol(contract);
             switch (orderType)
             {
                 case OrderType.Market:
                     order = new MarketOrder(mappedSymbol,
                         quantity,
-                        new DateTime() // not sure how to get this data
+                        new DateTime(), // not sure how to get this data
+                        orderTag
                         );
                     break;
 
                 case OrderType.MarketOnOpen:
                     order = new MarketOnOpenOrder(mappedSymbol,
                         quantity,
-                        new DateTime());
+                        new DateTime(),
+                        orderTag);
                     break;
 
                 case OrderType.MarketOnClose:
                     order = new MarketOnCloseOrder(mappedSymbol,
                         quantity,
-                        new DateTime()
+                        new DateTime(),
+                        orderTag
                         );
                     break;
 
@@ -3225,7 +3278,8 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                     order = new LimitOrder(mappedSymbol,
                         quantity,
                         NormalizePriceToLean(limitPrice, mappedSymbol),
-                        new DateTime()
+                        new DateTime(),
+                        orderTag
                         );
                     break;
 
@@ -3233,7 +3287,8 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                     order = new StopMarketOrder(mappedSymbol,
                         quantity,
                         NormalizePriceToLean(auxPrice, mappedSymbol),
-                        new DateTime()
+                        new DateTime(),
+                        orderTag
                         );
                     break;
 
@@ -3242,7 +3297,8 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                         quantity,
                         NormalizePriceToLean(auxPrice, mappedSymbol),
                         NormalizePriceToLean(limitPrice, mappedSymbol),
-                        new DateTime()
+                        new DateTime(),
+                        orderTag
                         );
                     break;
 
@@ -3265,7 +3321,8 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                         NormalizePriceToLean(trailingStopPrice, mappedSymbol),
                         trailingAmount,
                         trailingAsPecentage,
-                        new DateTime()
+                        new DateTime(),
+                        orderTag
                     );
                     break;
 
@@ -3274,7 +3331,8 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                         quantity,
                         NormalizePriceToLean(auxPrice, mappedSymbol),
                         NormalizePriceToLean(limitPrice, mappedSymbol),
-                        new DateTime()
+                        new DateTime(),
+                        orderTag
                     );
                     break;
 
@@ -3282,7 +3340,8 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                     order = new ComboMarketOrder(mappedSymbol,
                         quantity,
                         new DateTime(),
-                        groupOrderManager
+                        groupOrderManager,
+                        orderTag
                     );
                     break;
 
@@ -3291,7 +3350,8 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                         quantity,
                         NormalizePriceToLean(limitPrice, mappedSymbol),
                         new DateTime(),
-                        groupOrderManager
+                        groupOrderManager,
+                        orderTag
                     );
                     break;
 
@@ -3300,7 +3360,8 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                         quantity,
                         NormalizePriceToLean(limitPrice, mappedSymbol),
                         new DateTime(),
-                        groupOrderManager
+                        groupOrderManager,
+                        orderTag
                     );
                     break;
 
