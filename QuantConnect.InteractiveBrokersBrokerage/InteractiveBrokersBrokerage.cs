@@ -800,15 +800,40 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         }
 
         /// <summary>
-        /// Gets the execution details matching the filter
+        /// Gets the execution details matching the filter for this brokerage client.
         /// </summary>
         /// <returns>A list of executions matching the filter</returns>
         public List<IB.ExecutionDetailsEventArgs> GetExecutions(string symbol, string type, string exchange, DateTime? timeSince, string side)
         {
+            return GetExecutions(symbol, type, exchange, timeSince, side, null);
+        }
+
+        /// <summary>
+        /// Gets execution details matching the filter and optionally overrides the client id filter.
+        /// </summary>
+        /// <param name="symbol">Optional symbol filter.</param>
+        /// <param name="type">Optional security type filter.</param>
+        /// <param name="exchange">Optional exchange filter.</param>
+        /// <param name="timeSince">Optional lower bound of execution time.</param>
+        /// <param name="side">Optional side filter.</param>
+        /// <param name="executionClientId">
+        /// Optional execution filter client id. When null, this brokerage instance client id is used.
+        /// Use 0 to request executions across client ids for the account.
+        /// </param>
+        /// <returns>A list of executions matching the filter</returns>
+        public List<IB.ExecutionDetailsEventArgs> GetExecutions(
+            string symbol,
+            string type,
+            string exchange,
+            DateTime? timeSince,
+            string side,
+            int? executionClientId
+        )
+        {
             var filter = new ExecutionFilter
             {
                 AcctCode = _account,
-                ClientId = _clientId,
+                ClientId = executionClientId ?? _clientId,
                 Exchange = exchange,
                 SecType = type ?? IB.SecurityType.Undefined,
                 Symbol = symbol,
