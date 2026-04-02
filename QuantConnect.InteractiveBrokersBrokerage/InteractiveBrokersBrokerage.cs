@@ -84,6 +84,10 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         /// </summary>
         /// <remarks>I've seen combo limit order take up to 5 seconds to be trigger a submission event</remarks>
         private static readonly TimeSpan _noSubmissionOrdersResponseTimeout = TimeSpan.FromSeconds(Config.GetInt("ib-no-submission-orders-response-timeout", 10));
+        private static readonly int _subscriptionRestoreBatchSize = Math.Max(1, Config.GetInt("ib-subscription-restore-batch-size", 10));
+        private static readonly TimeSpan _subscriptionRestoreBatchDelay = TimeSpan.FromMilliseconds(
+            Math.Max(0, Config.GetInt("ib-subscription-restore-batch-delay-ms", 250))
+        );
         private static bool _submissionOrdersWarningSent;
         private bool _sentFAOrderPropertiesWarning;
 
@@ -114,6 +118,41 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         {
             // Existing orders created in TWS can *only* be cancelled/modified when connected with ClientId = 0
             return Config.GetInt("ib-client-id", 0);
+        }
+
+        internal static bool IsInformationalIbErrorCode(int errorCode)
+        {
+            return errorCode == 2104
+                || errorCode == 2106
+                || errorCode == 2107
+                || errorCode == 2108
+                || errorCode == 2158;
+        }
+
+        internal static IReadOnlyList<List<Symbol>> CreateSubscriptionRestoreBatches(IEnumerable<Symbol> symbols, int batchSize)
+        {
+            var effectiveBatchSize = Math.Max(1, batchSize);
+            var batches = new List<List<Symbol>>();
+            var currentBatch = new List<Symbol>(effectiveBatchSize);
+
+            foreach (var symbol in symbols ?? Enumerable.Empty<Symbol>())
+            {
+                currentBatch.Add(symbol);
+                if (currentBatch.Count < effectiveBatchSize)
+                {
+                    continue;
+                }
+
+                batches.Add(currentBatch);
+                currentBatch = new List<Symbol>(effectiveBatchSize);
+            }
+
+            if (currentBatch.Count > 0)
+            {
+                batches.Add(currentBatch);
+            }
+
+            return batches;
         }
 
         // daily restart is at 23:45 local host time
@@ -2064,7 +2103,15 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                 return;
             }
 
-            Log.Trace($"InteractiveBrokersBrokerage.HandleError(): RequestId: {requestId} ErrorCode: {errorCode} - {errorMsg}");
+            var errorLogMessage = $"InteractiveBrokersBrokerage.HandleError(): RequestId: {requestId} ErrorCode: {errorCode} - {errorMsg}";
+            if (IsInformationalIbErrorCode(errorCode))
+            {
+                Log.Debug(errorLogMessage);
+            }
+            else
+            {
+                Log.Trace(errorLogMessage);
+            }
 
             if (errorCode == 2105 || errorCode == 2103)
             {
@@ -2246,7 +2293,25 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                 _subscribedTickers.Clear();
             }
 
-            Subscribe(subscribedSymbols);
+            var batches = CreateSubscriptionRestoreBatches(subscribedSymbols, _subscriptionRestoreBatchSize);
+            if (batches.Count == 0)
+            {
+                return;
+            }
+
+            Log.Debug($"InteractiveBrokersBrokerage.RestoreDataSubscriptions(): Restoring {subscribedSymbols.Count} subscriptions in {batches.Count} batches.");
+
+            for (var index = 0; index < batches.Count; index++)
+            {
+                var batch = batches[index];
+                Log.Debug($"InteractiveBrokersBrokerage.RestoreDataSubscriptions(): Restoring batch {index + 1}/{batches.Count} ({batch.Count} symbols).");
+                Subscribe(batch, suppressPerSymbolTrace: true);
+
+                if (index < batches.Count - 1 && _subscriptionRestoreBatchDelay > TimeSpan.Zero)
+                {
+                    Thread.Sleep(_subscriptionRestoreBatchDelay);
+                }
+            }
         }
 
         /// <summary>
@@ -4217,7 +4282,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         /// Adds the specified symbols to the subscription
         /// </summary>
         /// <param name="symbols">The symbols to be added keyed by SecurityType</param>
-        private bool Subscribe(IEnumerable<Symbol> symbols)
+        private bool Subscribe(IEnumerable<Symbol> symbols, bool suppressPerSymbolTrace = false)
         {
             if (!CanHandleSubscriptionRequest(symbols, "subscribe"))
             {
@@ -4230,7 +4295,10 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                 {
                     lock (_sync)
                     {
-                        Log.Trace("InteractiveBrokersBrokerage.Subscribe(): Subscribe Request: " + symbol.Value);
+                        if (!suppressPerSymbolTrace)
+                        {
+                            Log.Trace("InteractiveBrokersBrokerage.Subscribe(): Subscribe Request: " + symbol.Value);
+                        }
 
                         if (!_subscribedSymbols.ContainsKey(symbol))
                         {
@@ -4246,7 +4314,10 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                             // Skip subscribing to expired option contracts
                             if (OptionSymbol.IsOptionContractExpired(symbol, DateTime.UtcNow))
                             {
-                                Log.Trace($"InteractiveBrokersBrokerage.Subscribe(): Skipping subscription for {symbol} because the contract has expired.");
+                                if (!suppressPerSymbolTrace)
+                                {
+                                    Log.Trace($"InteractiveBrokersBrokerage.Subscribe(): Skipping subscription for {symbol} because the contract has expired.");
+                                }
                                 continue;
                             }
 
@@ -4273,7 +4344,10 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                             _subscribedSymbols[symbol] = id;
                             _subscribedTickers[id] = new SubscriptionEntry { Symbol = subscribeSymbol, PriceMagnifier = priceMagnifier };
 
-                            Log.Trace($"InteractiveBrokersBrokerage.Subscribe(): Subscribe Processed: {symbol.Value} ({GetContractDescription(contract)}) # {id}. SubscribedSymbols.Count: {_subscribedSymbols.Count}");
+                            if (!suppressPerSymbolTrace)
+                            {
+                                Log.Trace($"InteractiveBrokersBrokerage.Subscribe(): Subscribe Processed: {symbol.Value} ({GetContractDescription(contract)}) # {id}. SubscribedSymbols.Count: {_subscribedSymbols.Count}");
+                            }
                         }
                     }
                 }
@@ -5223,7 +5297,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         {
             if (!_messagingRateLimiter.WaitToProceed(TimeSpan.Zero))
             {
-                Log.Trace("The IB API request has been rate limited.");
+                Log.Debug("The IB API request has been rate limited.");
 
                 _messagingRateLimiter.WaitToProceed();
             }
